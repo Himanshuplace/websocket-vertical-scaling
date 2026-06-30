@@ -1,0 +1,11 @@
+.git
+.gitignore
+bin/
+data/
+*.log
+*.md
+docs/
+web/
+deploy/
+.claude/
+README.md

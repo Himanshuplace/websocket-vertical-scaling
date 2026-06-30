@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: wsfanout
+  labels: { app: gateway }
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: gateway }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0   # never take a pod down before its replacement is Ready
+      maxSurge: 1         # bring up one new pod at a time, then drain an old one
+  template:
+    metadata:
+      labels: { app: gateway }
+      annotations:
+        # Scrape the admin port for /metrics.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      # Must exceed preStop sleep + DRAIN_TIMEOUT + slack. Drain is 25s, preStop
+      # 10s => 60s leaves headroom for in-flight flush.
+      terminationGracePeriodSeconds: 60
+      # Spread pods across nodes/zones so one node/zone failure can't take the
+      # whole fleet (no single point of failure — docs/06-deployment-and-ha.md).
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: gateway }
+      containers:
+        - name: gateway
+          # Built with the redis tag: docker build --build-arg BUILD_TAGS=redis
+          image: wsfanout:redis
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: wsfanout-config }
+            # - secretRef: { name: wsfanout-secrets }   # when AUTH_ENABLED=true
+          env:
+            # NODE_ID = pod name, via the downward API, so logs/metrics/welcome
+            # frames identify exactly which pod a client is on.
+            - name: NODE_ID
+              valueFrom:
+                fieldRef: { fieldPath: metadata.name }
+          ports:
+            - { name: ws, containerPort: 8080 }
+            - { name: admin, containerPort: 9090 }
+          # Liveness: is the process alive? Must NOT depend on Redis — a bus blip
+          # must never cause Kubernetes to restart every gateway at once.
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness: should the LB send NEW connections here? Flips to 503 on
+          # drain/capacity, removing the pod from the Service endpoints WITHOUT
+          # killing existing connections.
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            periodSeconds: 2
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              # Native sleep handler (k8s >= 1.29). Gives the EndpointSlice
+              # controller and the LB time to stop routing new connections here
+              # BEFORE the process receives SIGTERM and starts its own drain.
+              # On older clusters use: exec: { command: ["/bin/sleep","10"] }
+              # with a shell-bearing base image instead of distroless.
+              sleep: { seconds: 10 }
+          resources:
+            requests: { cpu: "500m", memory: "512Mi" }
+            limits: { cpu: "2", memory: "2Gi" }
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: wsfanout
+  labels: { app: gateway }
+spec:
+  # ClusterIP fronted by HAProxy / an Ingress / a cloud L4 LB. For a cloud NLB,
+  # use type: LoadBalancer with externalTrafficPolicy: Local to preserve client
+  # IPs and avoid an extra hop.
+  type: ClusterIP
+  selector: { app: gateway }
+  ports:
+    - { name: ws, port: 80, targetPort: ws }

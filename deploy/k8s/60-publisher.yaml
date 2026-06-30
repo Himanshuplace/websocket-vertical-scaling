@@ -1,0 +1,41 @@
+# The market-data publisher. With a broker (Redis), it just connects to the bus
+# and publishes — no peer list to manage (contrast the mesh transport, which
+# needs every node's address). That operational simplicity is the main reason to
+# pick a broker over a mesh in Kubernetes.
+#
+# CRITICAL: keep this at exactly ONE replica per symbol set. Per-symbol sequence
+# numbers are only monotonic if a single process assigns them. To scale ingest,
+# partition symbols across publishers (e.g. one Deployment per shard with a
+# disjoint SIMULATE_SYMBOLS) so no symbol is ever published twice.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: publisher
+  namespace: wsfanout
+spec:
+  replicas: 1
+  strategy: { type: Recreate }   # never run two publishers for the same symbols
+  selector:
+    matchLabels: { app: publisher }
+  template:
+    metadata:
+      labels: { app: publisher }
+    spec:
+      containers:
+        - name: publisher
+          image: wsfanout:redis
+          command: ["/usr/local/bin/publisher"]
+          env:
+            - { name: BUS_KIND, value: "redis" }
+            - { name: REDIS_URL, value: "redis://redis:6379/0" }
+            - { name: WIRE_FORMAT, value: "binary" }
+            - { name: SIMULATE_SYMBOLS, value: "RELIANCE,INFY,TCS,HDFCBANK,ICICIBANK,SBIN,ITC,WIPRO,LT,AXISBANK" }
+            - { name: SIMULATE_RATE, value: "50" }
+          resources:
+            requests: { cpu: "250m", memory: "128Mi" }
+            limits: { cpu: "1", memory: "512Mi" }
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }

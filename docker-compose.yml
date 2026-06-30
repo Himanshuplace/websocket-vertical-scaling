@@ -1,0 +1,87 @@
+# A complete, broker-free multi-node demo: HAProxy in front of three gateways,
+# a single publisher feeding all of them over the stdlib TCP mesh, and
+# Prometheus scraping every node. This runs the SAME code path as production;
+# only the bus transport differs from the Redis/NATS deployment in deploy/k8s.
+#
+#   docker compose up --build
+#   # browse:  http://localhost:8080/ (HAProxy -> gateways) with web/index.html
+#   # stats:   http://localhost:8404/
+#   # metrics: http://localhost:9091/  (Prometheus)
+#
+# The publisher dials every gateway's mesh port (full mesh, send-only). The
+# gateways only ACCEPT mesh connections (BUS_PEERS empty) because market data
+# flows one way: publisher -> gateways -> clients.
+
+x-gateway-common: &gateway-common
+  build:
+    context: .
+  image: wsfanout:local
+  restart: unless-stopped
+  environment: &gateway-env
+    BUS_KIND: mesh
+    BUS_ADDR: ":7000"
+    WIRE_FORMAT: json
+    DROP_POLICY: conflate
+    SEND_QUEUE_SIZE: "1024"
+    HISTORY_DEPTH: "2048"
+    MAX_CONNECTIONS: "100000"
+    WS_ADDR: ":8080"
+    ADMIN_ADDR: ":9090"
+  expose:
+    - "8080"
+    - "9090"
+    - "7000"
+
+services:
+  gw1:
+    <<: *gateway-common
+    hostname: gw1
+    environment:
+      <<: *gateway-env
+      NODE_ID: gw1
+
+  gw2:
+    <<: *gateway-common
+    hostname: gw2
+    environment:
+      <<: *gateway-env
+      NODE_ID: gw2
+
+  gw3:
+    <<: *gateway-common
+    hostname: gw3
+    environment:
+      <<: *gateway-env
+      NODE_ID: gw3
+
+  publisher:
+    image: wsfanout:local
+    build:
+      context: .
+    entrypoint: ["/usr/local/bin/publisher"]
+    restart: unless-stopped
+    depends_on: [gw1, gw2, gw3]
+    environment:
+      BUS_KIND: mesh
+      BUS_ADDR: ":7000"
+      BUS_PEERS: "gw1:7000,gw2:7000,gw3:7000"
+      SIMULATE_SYMBOLS: "RELIANCE,INFY,TCS,HDFCBANK,ICICIBANK,SBIN,ITC,WIPRO,LT,AXISBANK"
+      SIMULATE_RATE: "25"
+      WIRE_FORMAT: json
+
+  haproxy:
+    image: haproxy:3.0-alpine
+    depends_on: [gw1, gw2, gw3]
+    ports:
+      - "8080:80"     # client entrypoint (HAProxy :80 -> gateways :8080)
+      - "8404:8404"   # HAProxy stats UI
+    volumes:
+      - ./deploy/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+
+  prometheus:
+    image: prom/prometheus:latest
+    depends_on: [gw1, gw2, gw3]
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro

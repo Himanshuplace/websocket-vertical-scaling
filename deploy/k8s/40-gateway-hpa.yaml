@@ -1,0 +1,46 @@
+# Horizontal Pod Autoscaler.
+#
+# CPU is a POOR autoscaling signal for WebSocket gateways: a million idle-but-
+# connected sockets use little CPU yet pin memory and file descriptors. The
+# RIGHT signal is active connections per pod (ws_connections_active), exposed to
+# the HPA via the Prometheus Adapter as a custom/external metric. The CPU rule
+# below is a safe baseline; the commented block shows the connection-count rule
+# you should graduate to.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway
+  namespace: wsfanout
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: 3
+  maxReplicas: 50
+  behavior:
+    scaleDown:
+      # Connections are long-lived; scale down SLOWLY so we don't churn clients.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    # Preferred (requires prometheus-adapter):
+    # - type: Pods
+    #   pods:
+    #     metric: { name: ws_connections_active }
+    #     target: { type: AverageValue, averageValue: "100000" }

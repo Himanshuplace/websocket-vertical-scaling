@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>wsfanout — live market data</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; background:#0b0e14; color:#cdd6f4; }
+  header { padding: 12px 16px; background:#11151c; border-bottom:1px solid #1f2430; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  input, button { font: inherit; padding:6px 10px; background:#1f2430; color:#cdd6f4; border:1px solid #2a3140; border-radius:6px; }
+  button { cursor:pointer; }
+  button.primary { background:#3b82f6; border-color:#3b82f6; color:white; }
+  .pill { padding:2px 8px; border-radius:999px; font-size:12px; }
+  .up { background:#163a2b; color:#73d99b; } .down { background:#3a1620; color:#f38ba8; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:16px; padding:16px; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:6px 10px; border-bottom:1px solid #1f2430; }
+  th { color:#8b95a7; font-weight:600; }
+  td.price { font-variant-numeric: tabular-nums; }
+  #log { height:60vh; overflow:auto; background:#0d1017; border:1px solid #1f2430; border-radius:8px; padding:10px; white-space:pre-wrap; }
+  .muted { color:#6b7280; }
+  .stat { color:#8b95a7; } .stat b { color:#cdd6f4; }
+</style>
+</head>
+<body>
+<header>
+  <strong>wsfanout</strong>
+  <input id="url" size="34" value="ws://localhost:8080/ws" />
+  <input id="symbols" size="34" value="RELIANCE,INFY,TCS,HDFCBANK" />
+  <button id="connect" class="primary">Connect</button>
+  <span id="status" class="pill down">disconnected</span>
+  <span class="stat">node <b id="node">—</b></span>
+  <span class="stat">msgs <b id="count">0</b></span>
+  <span class="stat">gaps <b id="gaps">0</b></span>
+  <span class="stat">node-switches <b id="switches">0</b></span>
+</header>
+<main>
+  <div>
+    <table>
+      <thead><tr><th>Symbol</th><th>Price</th><th>Seq</th><th>Latency</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <div id="log"></div>
+</main>
+
+<script>
+// This client demonstrates the full client-side contract: subscribe, decode
+// JSON *and* binary ticks, detect per-symbol sequence gaps, and — the important
+// part — reconnect with RESUME so a server crash or rolling deploy costs the
+// user a few hundred bytes of replay instead of a full re-snapshot.
+const $ = (id) => document.getElementById(id);
+let ws = null, backoff = 500, count = 0, gaps = 0, switches = 0, lastNode = null;
+const lastSeq = {};          // symbol -> last seq we processed (cursor for resume)
+const rows = {};             // symbol -> <tr>
+
+function symbols() { return $('symbols').value.split(',').map(s => s.trim()).filter(Boolean); }
+function setStatus(s, ok) { const e = $('status'); e.textContent = s; e.className = 'pill ' + (ok ? 'up' : 'down'); }
+function log(msg) { const l = $('log'); l.textContent += msg + '\n'; l.scrollTop = l.scrollHeight; }
+
+function decodeBinaryTick(buf) {
+  const dv = new DataView(buf);
+  const len = dv.getUint8(0);
+  let off = 1;
+  const sym = new TextDecoder().decode(new Uint8Array(buf, off, len)); off += len;
+  const seq = Number(dv.getBigUint64(off)); off += 8;
+  const priceE4 = Number(dv.getBigInt64(off)); off += 8;
+  const ts = Number(dv.getBigInt64(off));
+  return { s: sym, q: seq, p: priceE4, t: ts };
+}
+
+function onTick(t) {
+  count++; $('count').textContent = count;
+  const prev = lastSeq[t.s] || 0;
+  if (prev !== 0 && t.q > prev + 1) { gaps++; $('gaps').textContent = gaps; log(`GAP on ${t.s}: ${prev} -> ${t.q}`); }
+  if (t.q <= prev) return; // duplicate (e.g. resume overlap): idempotent drop
+  lastSeq[t.s] = t.q;
+
+  let tr = rows[t.s];
+  if (!tr) { tr = document.createElement('tr'); rows[t.s] = tr; $('rows').appendChild(tr); }
+  const latency = t.t ? (Date.now() - Math.floor(t.t / 1e6)) + ' ms' : '—';
+  tr.innerHTML = `<td>${t.s}</td><td class="price">${(t.p / 1e4).toFixed(2)}</td><td>${t.q}</td><td class="muted">${latency}</td>`;
+}
+
+function onControl(m) {
+  switch (m.op) {
+    case 'welcome':
+      if (lastNode && lastNode !== m.node_id) { switches++; $('switches').textContent = switches; }
+      lastNode = m.node_id; $('node').textContent = m.node_id;
+      log(`welcome from ${m.node_id}`);
+      subscribeAndResume();
+      break;
+    case 'ack': log(`ack ${JSON.stringify(m.topics || m.cursor || {})}`); break;
+    case 'snapshot': log(`SNAPSHOT REQUIRED for ${m.topics} (gap too old) — clearing cursor`); (m.topics||[]).forEach(s => delete lastSeq[s]); break;
+    case 'goaway':
+      log(`GOAWAY from ${m.node_id} (${m.reason}); reconnecting in ${m.retry_ms}ms`);
+      backoff = (m.retry_ms || 1000); // honor the server's jittered backoff hint
+      ws.close();
+      break;
+    case 'error': log(`ERROR ${m.code}: ${m.reason}`); break;
+  }
+}
+
+function subscribeAndResume() {
+  const syms = symbols();
+  ws.send(JSON.stringify({ op: 'subscribe', topics: syms, req_id: 's1' }));
+  // If we already have cursors (i.e. this is a RECONNECT), ask the new node to
+  // replay the gap since our last seen seq per symbol.
+  const cursor = {};
+  for (const s of syms) if (lastSeq[s]) cursor[s] = lastSeq[s];
+  if (Object.keys(cursor).length) {
+    log(`resuming from ${JSON.stringify(cursor)}`);
+    ws.send(JSON.stringify({ op: 'resume', cursor, req_id: 'r1' }));
+  }
+}
+
+function connect() {
+  ws = new WebSocket($('url').value);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { setStatus('connected', true); backoff = 500; };
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) { onTick(decodeBinaryTick(ev.data)); return; }
+    const m = JSON.parse(ev.data);
+    if (m.op) onControl(m); else onTick(m); // text frame: control has "op", tick does not
+  };
+  ws.onclose = () => {
+    setStatus('reconnecting…', false);
+    const jitter = Math.floor(Math.random() * 400);
+    setTimeout(connect, backoff + jitter);
+    backoff = Math.min(backoff * 2, 10000);
+  };
+  ws.onerror = () => ws.close();
+}
+
+$('connect').onclick = () => { if (ws) ws.close(); connect(); };
+</script>
+</body>
+</html>

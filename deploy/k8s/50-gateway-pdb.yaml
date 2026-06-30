@@ -1,0 +1,14 @@
+# PodDisruptionBudget bounds how many gateways VOLUNTARY disruptions (node
+# drains, cluster upgrades) may take down at once. With graceful drain each
+# eviction is invisible to users, but we still cap concurrency so a node-pool
+# upgrade can't migrate the entire fleet's connections simultaneously (which
+# would be a fleet-wide reconnect storm).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+  namespace: wsfanout
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: gateway }

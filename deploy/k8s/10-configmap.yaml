@@ -1,0 +1,34 @@
+# Non-secret runtime config. JWT_SECRET would live in a Secret, not here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wsfanout-config
+  namespace: wsfanout
+data:
+  BUS_KIND: "redis"
+  REDIS_URL: "redis://redis:6379/0"
+  WIRE_FORMAT: "binary"          # compact ticks on the wire
+  DROP_POLICY: "conflate"        # latest-price-wins for slow clients
+  SEND_QUEUE_SIZE: "1024"
+  HUB_SHARDS: "256"
+  INDEX_SHARDS: "256"
+  HISTORY_DEPTH: "2048"          # per-topic frames retained for resume
+  MAX_CONNECTIONS: "150000"      # per-pod admission ceiling (/readyz trips here)
+  MAX_TOPICS_PER_CONN: "20000"
+  PING_INTERVAL: "30s"
+  READ_TIMEOUT: "70s"            # must exceed PING_INTERVAL so pongs keep it alive
+  DRAIN_TIMEOUT: "25s"           # graceful drain window (< terminationGracePeriod)
+  GOAWAY_JITTER: "8s"            # spread client reconnects during drain
+  WS_ADDR: ":8080"
+  ADMIN_ADDR: ":9090"
+  AUTH_ENABLED: "false"         # set "true" and add the Secret below to enforce
+---
+# Uncomment and `kubectl create secret generic wsfanout-secrets --from-literal=JWT_SECRET=...`
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: wsfanout-secrets
+#   namespace: wsfanout
+# type: Opaque
+# stringData:
+#   JWT_SECRET: "change-me"
